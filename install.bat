@@ -30,11 +30,8 @@ python -m pip install --upgrade pip
 pip install .
 
 echo Fetching latest Tor Expert Bundle URL for windows-x86_64...
-for /f "delims=" %%i in ('python -c "import re, urllib.request; arch='windows-x86_64'; pages=['https://torproject.org', 'https://torproject.org']; found=''; [found := m[0] for p in pages if not found for m in [re.findall(r'https?://[^\s\"\'>]+tor-expert-bundle-' + arch + r'-\d+\.\d+(?:\.\d+)?\.tar\.gz', urllib.request.urlopen(urllib.request.Request(p, headers={'User-Agent': 'Mozilla/5.0'}), timeout=15).read().decode('utf-8', errors='ignore'))] if m]; print(found)" 2^>nul') do set "TOR_URL=%%i"
-
-if not defined TOR_URL (
-    for /f "delims=" %%i in ('python -c "import re, urllib.request; arch='windows-x86_64'; html=urllib.request.urlopen(urllib.request.Request('https://torproject.org', headers={'User-Agent': 'Mozilla/5.0'}), timeout=15).read().decode('utf-8', errors='ignore'); versions=re.findall(r'href=\"(\d+\.\d+(?:\.\d+)?)/\"', html); latest=sorted(versions, key=lambda v: [int(x) for x in v.split('.')])[-1] if versions else ''; print(f'https://torproject.org{latest}/tor-expert-bundle-{arch}-{latest}.tar.gz' if latest else '')" 2^>nul') do set "TOR_URL=%%i"
-)
+set "TOR_URL="
+for /f "delims=" %%i in ('python "%APP_DIR%\get_tor_url.py" windows-x86_64 2^>nul') do set "TOR_URL=%%i"
 
 if not defined TOR_URL (
     echo Error: Could not automatically locate the latest Tor Expert Bundle URL.
