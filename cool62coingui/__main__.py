@@ -67,17 +67,25 @@ app = FastAPI()
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-def _node(base, path, method="GET", body=None):
+def _node(base, path, method="GET", body=None, timeout=30):
     try:
-        resp = requests.request(method, base.rstrip("/") + path, json=body, timeout=30)
+        resp = requests.request(method, base.rstrip("/") + path, json=body, timeout=timeout)
     except requests.RequestException as e:
         sys.stderr.write(f"error: cannot reach node ({e})\n")
-        sys.exit(1)
+        raise RuntimeError(f"cannot reach node ({e})") from e
     if resp.status_code >= 400:
         data = resp.json() if resp.headers.get("content-type") == "application/json" else {}
-        sys.stderr.write(f"error: {resp.status_code} {data.get('error', resp.text)}\n")
-        sys.exit(1)
+        error = data.get("error", resp.text)
+        sys.stderr.write(f"error: {resp.status_code} {error}\n")
+        raise RuntimeError(f"{resp.status_code} {error}")
     return resp.json()
+
+
+_balance_cache = {
+    "key": None,
+    "values": {},
+    "lock": threading.Lock(),
+}
 
 
 _info_cache = {"at": 0.0, "info": None}
@@ -375,11 +383,67 @@ class Api:
             sys.stderr.write(f"Failed saving account order: {e}\n")
             raise Exception(str(e))
     
+    def balances(self, addresses):
+        if not isinstance(addresses, (list, tuple)):
+            return {}
+
+        requested = {}
+        for raw in addresses:
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                requested[raw] = core.canonical_address(raw)
+            except Exception:
+                requested[raw] = None
+
+        if not requested:
+            return {}
+
+        unique = []
+        seen = set()
+        for canonical in requested.values():
+            if canonical is not None and canonical not in seen:
+                seen.add(canonical)
+                unique.append(canonical)
+
+        values = {}
+        with _balance_cache["lock"]:
+            info = _node_info() or {}
+            raw_key = (info.get("height"), info.get("tip"))
+            cache_key = raw_key if raw_key[0] is not None else None
+            if cache_key is not None and cache_key == _balance_cache["key"]:
+                values = dict(_balance_cache["values"])
+
+            fetched = {}
+            for canonical in unique:
+                if canonical in values:
+                    continue
+                try:
+                    node_data = _node(
+                        config["node"], f"/balance?address={canonical}",
+                        timeout=10)
+                    fetched[canonical] = _format_atoms(
+                        _balance_atoms(node_data))
+                except Exception as e:
+                    sys.stderr.write(
+                        f"Error fetching balance for {canonical}: {e}\n")
+                    break
+
+            if fetched:
+                values.update(fetched)
+                if cache_key is not None:
+                    _balance_cache["key"] = cache_key
+                    _balance_cache["values"] = dict(values)
+
+        return {
+            raw: (values.get(canonical, "Error")
+                  if canonical is not None else "Error")
+            for raw, canonical in requested.items()
+        }
+
     def balance(self, address):
         try:
-            address = core.canonical_address(address)
-            node_data = _node(config["node"], f"/balance?address={address}")
-            return _format_atoms(_balance_atoms(node_data))
+            return self.balances([address]).get(address, "Error")
         except Exception as e:
             sys.stderr.write(f"Error fetching balance for {address}: {e}\n")
             return "Error"
@@ -696,6 +760,9 @@ class Api:
             config["node"] = target_url
             _info_cache["at"] = 0.0
             _info_cache["info"] = None
+            with _balance_cache["lock"]:
+                _balance_cache["key"] = None
+                _balance_cache["values"].clear()
             with open(str(CONFIG_DIR), "w") as f:
                 json.dump(config, f, indent=4)
                 

@@ -26,14 +26,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     <main>
         <div class="header-container">
             <h3 class="page-title">Move Funds</h3>
-            <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px;">
-                <div style="display: flex; gap: 10px;">
-                    <button class="header-refresh-btn" onclick="window.location.reload();">Reload</button>
-                </div>
-                <span class="reload-notice-text">
-                    Balances incorrect? Try reloading. Local nodes may take a long time to sync.
-                </span>
-            </div>
         </div>
 
         <form id="transfer-form">
@@ -104,6 +96,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
     <div id="node-status" class="node-status">checking status...</div>
 
+    <script src="/static/balance-poller.js"></script>
     <script>
         let fromAddress = '';
         let toAddress = '';
@@ -177,8 +170,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
             fromCards.forEach(card => {
                 const addr = card.getAttribute('data-address');
-                const idx = card.getAttribute('data-index');
-                
+
                 card.addEventListener('click', () => {
                     if (card.classList.contains('selected')) return;
                     fromCards.forEach(c => c.classList.remove('selected'));
@@ -187,15 +179,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     txStatus.style.display = 'none';
                     updateUIStates();
                 });
-
-                pywebview.api.balance(addr).then(res => {
-                    document.getElementById('from-bal-' + idx).innerHTML = res + ' C62';
-                });
             });
 
             toCards.forEach(card => {
                 const addr = card.getAttribute('data-address');
-                const idx = card.getAttribute('data-index');
 
                 card.addEventListener('click', () => {
                     if (card.classList.contains('selected')) return;
@@ -205,11 +192,31 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     txStatus.style.display = 'none';
                     updateUIStates();
                 });
-
-                pywebview.api.balance(addr).then(res => {
-                    document.getElementById('to-bal-' + idx).innerHTML = res + ' C62';
-                });
             });
+
+            const balanceCards = Array.from(fromCards).concat(Array.from(toCards));
+            const balancePoller = createBalancePoller({
+                addresses: balanceCards.map(function(card) {
+                    return card.getAttribute('data-address');
+                }),
+                onBalances: function(balanceMap) {
+                    fromCards.forEach(function(card) {
+                        const idx = card.getAttribute('data-index');
+                        const result = balanceMap[card.getAttribute('data-address')];
+                        document.getElementById('from-bal-' + idx).innerHTML =
+                            (result === undefined || result === 'Error')
+                                ? 'Error' : result + ' C62';
+                    });
+                    toCards.forEach(function(card) {
+                        const idx = card.getAttribute('data-index');
+                        const result = balanceMap[card.getAttribute('data-address')];
+                        document.getElementById('to-bal-' + idx).innerHTML =
+                            (result === undefined || result === 'Error')
+                                ? 'Error' : result + ' C62';
+                    });
+                }
+            });
+            balancePoller.start();
 
             document.getElementById('amount').addEventListener('input', updateUIStates);
 

@@ -635,13 +635,6 @@ main {
     border-color: #9ca3af;
 }
 
-.reload-notice-text {
-    font-size: 0.75rem;
-    font-style: italic;
-    color: #6b7280;
-    margin-top: 2px;
-}
-
 .node-status {
     position: fixed;
     bottom: 0;

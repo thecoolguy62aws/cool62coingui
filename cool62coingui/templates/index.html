@@ -26,18 +26,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     <main>
         <div class="header-container">
             <h3 class="page-title">Your Accounts</h3>
-            
-            <div style="display: flex; gap: 10px; align-items: flex-start;">
-                
-                <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 6px;">
-                    <button class="header-refresh-btn" onclick="window.location.reload();">Reload</button>
-                    <span class="reload-notice-text" style="text-align: right; max-width: 250px;">
-                        Balances incorrect? Try reloading. Local nodes may take a long time to sync.
-                    </span>
-                </div>
-                
-                <button id="open-create-modal-btn" class="copy-button" type="button" style="padding: 6px 14px; font-size: 0.9rem;">+ New Account</button>
-            </div>
+            <button id="open-create-modal-btn" class="copy-button" type="button" style="padding: 6px 14px; font-size: 0.9rem;">+ New Account</button>
         </div>
         
         <div id="accounts-list-container" style="margin-top: 2rem;">
@@ -192,15 +181,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
     <div id="node-status" class="node-status">checking status...</div>
 
+    <script src="/static/balance-poller.js"></script>
     <script>
-        let totalBalance = 0;
-
         function formatTotal(value) {
             if (!isFinite(value)) return "0";
             return (Math.round(value * 1e8) / 1e8).toString();
         }
-        let completedRequests = 0;
-        const balances = {};
         let activeDeleteAddress = null;
         let activeRenameAddress = null;
 
@@ -440,34 +426,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 const index = card.getAttribute("data-index");
                 const deleteBtn = document.getElementById("delete-btn-" + index);
                 const renameBtn = document.getElementById("rename-btn-" + index);
-                
-                pywebview.api.balance(card.getAttribute("data-address"))
-                    .then(function(result) {
-                        document.getElementById("balance-" + index).innerHTML = result + " C62";
-                        const balNum = Number(result);
-                        balances[index] = isNaN(balNum) ? 999 : balNum;
-                        
-                        if (!isNaN(balNum)) {
-                            totalBalance = totalBalance + balNum;
-                        }
-
-                        if (balances[index] === 0 && deleteBtn) {
-                            deleteBtn.style.display = "inline-block";
-                        } else if (deleteBtn) {
-                            deleteBtn.style.display = "none";
-                        }
-                    })
-                    .catch(function() {
-                        document.getElementById("balance-" + index).innerHTML = "Error";
-                        balances[index] = 999;
-                        if (deleteBtn) deleteBtn.style.display = "none";
-                    })
-                    .finally(function() {
-                        completedRequests++;
-                        if (completedRequests === cards.length) {
-                            document.getElementById("total-balance").innerHTML = '<span>Total Balance: </span>' + formatTotal(totalBalance) + " C62";
-                        }
-                    });
 
                 renameBtn.addEventListener("click", function(e) {
                     e.stopPropagation();
@@ -514,6 +472,46 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     });
                 }
             });
+
+            function updateBalances(balanceMap) {
+                let total = 0;
+                let hasError = false;
+
+                cards.forEach(function(card) {
+                    const index = card.getAttribute("data-index");
+                    const address = card.getAttribute("data-address");
+                    const balanceEl = document.getElementById("balance-" + index);
+                    const deleteBtn = document.getElementById("delete-btn-" + index);
+                    const text = balanceMap[address];
+                    const value = Number(text);
+
+                    if (text === undefined || text === "Error" || isNaN(value)) {
+                        balanceEl.innerHTML = "Error";
+                        hasError = true;
+                        if (deleteBtn) deleteBtn.style.display = "none";
+                        return;
+                    }
+
+                    balanceEl.innerHTML = text + " C62";
+                    total = total + value;
+
+                    if (deleteBtn) {
+                        deleteBtn.style.display = value === 0 ? "inline-block" : "none";
+                    }
+                });
+
+                document.getElementById("total-balance").innerHTML = hasError
+                    ? '<span>Total Balance: </span>Error'
+                    : '<span>Total Balance: </span>' + formatTotal(total) + " C62";
+            }
+
+            const balancePoller = createBalancePoller({
+                addresses: Array.from(cards, function(card) {
+                    return card.getAttribute("data-address");
+                }),
+                onBalances: updateBalances
+            });
+            balancePoller.start();
 
             let orderSaveChain = Promise.resolve();
             function commitNewOrder() {

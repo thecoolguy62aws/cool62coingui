@@ -26,14 +26,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     <main>
         <div class="header-container">
             <h3 class="page-title">Receive cool62coin</h3>
-            <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px;">
-                <div style="display: flex; gap: 10px;">
-                    <button class="header-refresh-btn" onclick="window.location.reload();">Reload</button>
-                </div>
-                <span class="reload-notice-text">
-                    Balances incorrect? Try reloading. Local nodes may take a long time to sync.
-                </span>
-            </div>
         </div>
         <form id="account-form">
             <p class="text" style="margin-top: 2rem;">Pick an account:</p>
@@ -56,6 +48,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
     <div id="node-status" class="node-status">checking status...</div>
 
+    <script src="/static/balance-poller.js"></script>
     <script>
         window.addEventListener('pywebviewready', function() {
             const cards = document.querySelectorAll('.account-card');
@@ -66,9 +59,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             setInterval(updateNodeStatus, 5000);
 
             cards.forEach(card => {
-                const index = card.getAttribute('data-index');
                 const address = card.getAttribute('data-address');
-                
+
                 card.addEventListener('click', () => {
                     if (card.classList.contains('selected')) return;
 
@@ -79,16 +71,23 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     copyBtn.disabled = false;
                     copyBtn.innerText = "Copy";
                 });
-
-                pywebview.api.balance(address)
-                    .then(result => {
-                        document.getElementById(`balance-${index}`).innerHTML = `${result} C62`;
-                    })
-                    .catch(err => {
-                        document.getElementById(`balance-${index}`).innerHTML = "Error";
-                        console.error("Failed to load balance for " + address, err);
-                    });
             });
+
+            const balancePoller = createBalancePoller({
+                addresses: Array.from(cards, function(card) {
+                    return card.getAttribute('data-address');
+                }),
+                onBalances: function(balanceMap) {
+                    cards.forEach(function(card) {
+                        const index = card.getAttribute('data-index');
+                        const result = balanceMap[card.getAttribute('data-address')];
+                        const balanceEl = document.getElementById('balance-' + index);
+                        balanceEl.innerHTML = (result === undefined || result === 'Error')
+                            ? 'Error' : result + ' C62';
+                    });
+                }
+            });
+            balancePoller.start();
 
             copyBtn.addEventListener('click', () => {
                 if (!addressInput.value) return;

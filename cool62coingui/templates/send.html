@@ -26,14 +26,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     <main>
         <div class="header-container">
             <h3 class="page-title">Send cool62coin</h3>
-            <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px;">
-                <div style="display: flex; gap: 10px;">
-                    <button class="header-refresh-btn" onclick="window.location.reload();">Reload</button>
-                </div>
-                <span class="reload-notice-text">
-                    Balances incorrect? Try reloading. Local nodes may take a long time to sync.
-                </span>
-            </div>
         </div>
 
         <p class="text" style="margin-top: 2rem;">Select source account:</p>
@@ -101,9 +93,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
     <div id="node-status" class="node-status">checking status...</div>
 
+    <script src="/static/balance-poller.js"></script>
     <script>
-        let totalBalance = 0;
-        let completedRequests = 0;
         let isAddressValid = false; 
         let feeCoins = 1;
         let coinDecimals = 8;
@@ -186,9 +177,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             });
 
             cards.forEach(card => {
-                const index = card.getAttribute('data-index');
                 const address = card.getAttribute('data-address');
-                
+
                 card.addEventListener('click', () => {
                     if (card.classList.contains('selected')) return;
 
@@ -199,12 +189,23 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     txStatus.style.display = 'none';
                     updateButtonState();
                 });
-
-                pywebview.api.balance(address)
-                    .then(result => {
-                        document.getElementById('balance-' + index).innerHTML = result + ' C62';
-                    });
             });
+
+            const balancePoller = createBalancePoller({
+                addresses: Array.from(cards, function(card) {
+                    return card.getAttribute('data-address');
+                }),
+                onBalances: function(balanceMap) {
+                    cards.forEach(function(card) {
+                        const index = card.getAttribute('data-index');
+                        const result = balanceMap[card.getAttribute('data-address')];
+                        const balanceEl = document.getElementById('balance-' + index);
+                        balanceEl.innerHTML = (result === undefined || result === 'Error')
+                            ? 'Error' : result + ' C62';
+                    });
+                }
+            });
+            balancePoller.start();
 
             sendForm.addEventListener('submit', function(e) {
                 e.preventDefault();
