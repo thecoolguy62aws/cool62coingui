@@ -67,6 +67,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         </button>
     </main>
 
+    <div id="node-status" class="node-status">checking status...</div>
+
     <script>
         let selectedNodeType = "";
         const currentActiveEndpoint = "{{ current_node }}";
@@ -77,6 +79,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             const customWrapper = document.getElementById("custom-input-wrapper");
             const customUrlInput = document.getElementById("custom-node-url-input");
             const statusNotice = document.getElementById("settings-status-msg");
+
+            updateNodeStatus();
+            setInterval(updateNodeStatus, 1000);
 
             if (currentActiveEndpoint === "https://coinnode.cool62.net") {
                 selectedNodeType = "remote";
@@ -137,6 +142,14 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     });
             });
         });
+        async function updateNodeStatus() {
+            try {
+                const response = await window.pywebview.api.node_status();
+                document.getElementById('node-status').innerText = response;
+            } catch (error) {
+                console.error('Error updating node status:', error);
+            }
+        }
     </script>
 </body>
 </html>

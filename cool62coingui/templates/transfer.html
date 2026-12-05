@@ -102,6 +102,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         </div>
     </div>
 
+    <div id="node-status" class="node-status">checking status...</div>
+
     <script>
         let fromAddress = '';
         let toAddress = '';
@@ -125,6 +127,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             const modalCancelBtn = document.getElementById('modal-cancel-btn');
             const modalConfirmBtn = document.getElementById('modal-confirm-btn');
             const amountInput = document.getElementById('amount');
+
+            updateNodeStatus();
+            setInterval(updateNodeStatus, 5000);
 
             pywebview.api.get_fork_info().then(info => {
                 feeCoins = Number(info.fee);
@@ -258,6 +263,14 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     });
             });
         });
+        async function updateNodeStatus() {
+            try {
+                const response = await window.pywebview.api.node_status();
+                document.getElementById('node-status').innerText = response;
+            } catch (error) {
+                console.error('Error updating node status:', error);
+            }
+        }
     </script>
 </body>
 </html>

@@ -82,6 +82,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         </div>
     </div>
 
+    <div id="node-status" class="node-status">checking status...</div>
+
     <script>
         window.addEventListener("pywebviewready", function() {
             const cards = document.querySelectorAll(".account-card");
@@ -99,6 +101,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             const modalTxID = document.getElementById("modal-tx-id");
             const modalCopyTxIDBtn = document.getElementById("modal-copy-tx-id-btn");
             const modalTxCloseBtn = document.getElementById("modal-tx-close-btn");
+
+            updateNodeStatus();
+            setInterval(updateNodeStatus, 5000);
 
             modalTxCloseBtn.addEventListener("click", function() {
                 txDetailModal.classList.remove("active");
@@ -248,6 +253,14 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     });
             });
         });
+        async function updateNodeStatus() {
+            try {
+                const response = await window.pywebview.api.node_status();
+                document.getElementById('node-status').innerText = response;
+            } catch (error) {
+                console.error('Error updating node status:', error);
+            }
+        }
     </script>
 </body>
 </html>

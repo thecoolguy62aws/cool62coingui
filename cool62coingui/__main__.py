@@ -708,7 +708,44 @@ class Api:
         self.kill_local_node()
         webview.windows[0].destroy()
         sys.exit(0)
-
+        
+    def node_status(self):
+        if config.get("node", "https://coinnode.cool62.net") == "https://coinnode.cool62.net":
+            try:
+                height = requests.get("https://coinnode.cool62.net/info").json()["height"]
+                return f"official remote node at height {height}"
+            except Exception as e:
+                return "Failing to communicate with official remote node. If this message stays present, check your node configuration."
+        elif config.get("node", "https://coinnode.cool62.net") == "http://127.0.0.1:8090":
+            try:
+                official_height = requests.get("https://coinnode.cool62.net/info").json()["height"]
+            except:
+                official_height = 0
+            
+            try:
+                height = requests.get("http://127.0.0.1:8090/info").json()["height"]
+                
+                if official_height > height:
+                    return f"local node synchronizing at height {height}/{official_height}"
+                else:
+                    return f"local node at height {height}"
+            except Exception as e:
+                return f"Failing to communicate with local node. Try checking if another process is using port 8090."
+        else:
+            try:
+                official_height = requests.get("https://coinnode.cool62.net/info").json()["height"]
+            except:
+                official_height = 0
+            
+            try:
+                height = requests.get(config.get("node", "https://coinnode.cool62.net/info")).json()["height"]
+                
+                if official_height > height:
+                    return f"unofficial remote node synchronizing at height {height}/{official_height}"
+                else:
+                    return f"unofficial remote node at height {height}"
+            except Exception as e:
+                return "Failing to communicate with unoffical remote node. If this message stays present, check your node configuration." 
 
 local_node_started = False
 

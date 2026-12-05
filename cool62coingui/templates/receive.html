@@ -53,12 +53,18 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             <button id="copy-address-button" type="button" class="copy-button" disabled>Copy</button>
         </div>
     </main>
+
+    <div id="node-status" class="node-status">checking status...</div>
+
     <script>
         window.addEventListener('pywebviewready', function() {
             const cards = document.querySelectorAll('.account-card');
             const copyBtn = document.getElementById('copy-address-button');
             const addressInput = document.getElementById('target-address-input');
             
+            updateNodeStatus();
+            setInterval(updateNodeStatus, 5000);
+
             cards.forEach(card => {
                 const index = card.getAttribute('data-index');
                 const address = card.getAttribute('data-address');
@@ -99,6 +105,14 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     });
             });
         });
+        async function updateNodeStatus() {
+            try {
+                const response = await window.pywebview.api.node_status();
+                document.getElementById('node-status').innerText = response;
+            } catch (error) {
+                console.error('Error updating node status:', error);
+            }
+        }
     </script>
 </body>
 </html>

@@ -641,3 +641,18 @@ main {
     color: #6b7280;
     margin-top: 2px;
 }
+
+.node-status {
+    position: fixed;
+    bottom: 0;
+    right: 0;
+    z-index: 1000;
+  
+    background-color: #e0e0e0;
+    color: #333;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-top: 1px solid #ccc;
+    border-left: 1px solid #ccc;
+    border-top-left-radius: 4px;
+}

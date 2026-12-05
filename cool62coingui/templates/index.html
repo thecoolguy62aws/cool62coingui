@@ -190,6 +190,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         </div>
     </div>
 
+    <div id="node-status" class="node-status">checking status...</div>
+
     <script>
         let totalBalance = 0;
 
@@ -244,6 +246,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             const newAccountNameInput = document.getElementById("new-account-name");
             const importAccountNameInput = document.getElementById("import-account-name");
             const importSeedInput = document.getElementById("import-seed-input");
+            
+            updateNodeStatus();
+            setInterval(updateNodeStatus, 5000);
 
             if (cards.length === 0) {
                 document.getElementById("total-balance").innerHTML = '<span>Total Balance: </span>0 C62';
@@ -525,6 +530,14 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                     });
             }
         });
+        async function updateNodeStatus() {
+            try {
+                const response = await window.pywebview.api.node_status();
+                document.getElementById('node-status').innerText = response;
+            } catch (error) {
+                console.error('Error updating node status:', error);
+            }
+        }
     </script>
 
 
