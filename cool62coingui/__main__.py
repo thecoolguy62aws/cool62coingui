@@ -572,7 +572,7 @@ class Api:
     
     def get_history(self, address):
         try:
-            tx_history = []
+            entries = []
             seen_transactions = set()
             target = _canonical(address)
             info = _node_info() or {}
@@ -582,61 +582,31 @@ class Api:
                 reward_atoms = core.coins_to_atoms(info.get("reward", 100))
             reward_atoms = int(reward_atoms)
             legacy_reward_atoms = core.coins_to_atoms(100)
-            blocks = []
 
-            try:
-                pool_data = _node(config["node"], "/txpool")
-                pool_txs = pool_data.get("transactions", pool_data.get("txpool", []))
-                for tx in pool_txs:
-                    if _canonical(tx.get("sender")) == target or _canonical(tx.get("receiver")) == target:
-                        tx_key = (_canonical(tx.get("sender")), _canonical(tx.get("receiver")),
-                                  tx.get("nonce"), tx.get("version", core.TX_VERSION_LEGACY),
-                                  tx.get("amount"))
-                        
-                        if tx_key not in seen_transactions:
-                            seen_transactions.add(tx_key)
-                            sender = tx.get("sender")
-                            receiver = tx.get("receiver")
-                            if _canonical(sender) == target:
-                                sender = address
-                            if _canonical(receiver) == target:
-                                receiver = address
-                            tx_history.append({
-                                "sender": sender,
-                                "receiver": receiver,
-                                "amount": _history_amount(tx),
-                                "nonce": tx.get("nonce"),
-                                "memo": tx.get("memo", ""),
-                                "signature": tx.get("signature"),
-                                "status": "Unconfirmed"
-                            })
-            except Exception as pool_err:
-                sys.stderr.write(f"Could not read txpool: {pool_err}\n")
-
+            # Each history entry is stored with a (block, position) sort key.
+            # Block index is the only reliable chronological ordering; the
+            # transaction nonce is an arbitrary replay-protection value and
+            # must not be used for sorting.
             try:
                 chain_data = _node(config["node"], "/chain")
                 blocks = chain_data.get("blocks", chain_data.get("chain", []))
-                
+
                 for block in blocks:
                     block_height = block.get("height")
                     if block_height is None:
                         block_height = block.get("index")
+                    sort_height = block_height if isinstance(block_height, int) else 0
                     if block_height is None:
                         block_height = "?"
-                        
-                    for tx in block.get("transactions", []):
+
+                    transactions = block.get("transactions", [])
+                    for position, tx in enumerate(transactions):
                         if _canonical(tx.get("sender")) == target or _canonical(tx.get("receiver")) == target:
                             tx_key = (_canonical(tx.get("sender")), _canonical(tx.get("receiver")),
                                       tx.get("nonce"), tx.get("version", core.TX_VERSION_LEGACY),
                                       tx.get("amount"))
-                            
+
                             if tx_key in seen_transactions:
-                                for existing_tx in tx_history:
-                                    if (_canonical(existing_tx["sender"]) == _canonical(tx.get("sender")) and
-                                        _canonical(existing_tx["receiver"]) == _canonical(tx.get("receiver")) and
-                                        existing_tx["nonce"] == tx.get("nonce") and 
-                                        "?" in str(existing_tx["status"])):
-                                        existing_tx["status"] = f"Mined (Block {block_height})"
                                 continue
 
                             seen_transactions.add(tx_key)
@@ -646,45 +616,81 @@ class Api:
                                 sender = address
                             if _canonical(receiver) == target:
                                 receiver = address
-                            tx_history.append({
+                            entries.append((
+                                sort_height,
+                                position,
+                                {
+                                    "sender": sender,
+                                    "receiver": receiver,
+                                    "amount": _history_amount(tx),
+                                    "nonce": tx.get("nonce"),
+                                    "memo": tx.get("memo", ""),
+                                    "signature": tx.get("signature"),
+                                    "status": f"Mined (Block {block_height})"
+                                }
+                            ))
+
+                    if _canonical(block.get("miner")) == target:
+                        if isinstance(block_height, int) and block_height < activation:
+                            mined_atoms = legacy_reward_atoms
+                        else:
+                            mined_atoms = reward_atoms
+                        entries.append((
+                            sort_height,
+                            len(transactions),
+                            {
+                                "sender": "Mined",
+                                "receiver": address,
+                                "amount": _format_atoms(mined_atoms),
+                                "nonce": block.get("timestamp"),
+                                "memo": "",
+                                "signature": "N/A",
+                                "status": f"Mined (Block {block_height})"
+                            }
+                        ))
+            except Exception as chain_err:
+                sys.stderr.write(f"Could not read chain history: {chain_err}\n")
+
+            # Unconfirmed transactions are newer than anything on-chain, so they
+            # sort above every block. The pool list is append-only (oldest
+            # first), so a higher pool index means a newer transaction.
+            try:
+                pool_data = _node(config["node"], "/txpool")
+                pool_txs = pool_data.get("transactions", pool_data.get("txpool", []))
+                for pool_index, tx in enumerate(pool_txs):
+                    if _canonical(tx.get("sender")) == target or _canonical(tx.get("receiver")) == target:
+                        tx_key = (_canonical(tx.get("sender")), _canonical(tx.get("receiver")),
+                                  tx.get("nonce"), tx.get("version", core.TX_VERSION_LEGACY),
+                                  tx.get("amount"))
+
+                        if tx_key in seen_transactions:
+                            continue
+
+                        seen_transactions.add(tx_key)
+                        sender = tx.get("sender")
+                        receiver = tx.get("receiver")
+                        if _canonical(sender) == target:
+                            sender = address
+                        if _canonical(receiver) == target:
+                            receiver = address
+                        entries.append((
+                            float("inf"),
+                            pool_index,
+                            {
                                 "sender": sender,
                                 "receiver": receiver,
                                 "amount": _history_amount(tx),
                                 "nonce": tx.get("nonce"),
                                 "memo": tx.get("memo", ""),
                                 "signature": tx.get("signature"),
-                                "status": f"Mined (Block {block_height})"
-                            })
-            except Exception as chain_err:
-                sys.stderr.write(f"Could not read chain history: {chain_err}\n")
-        
-            try:
-                for block in blocks:
-                    block_height = block.get("height")
-                    if block_height is None:
-                        block_height = block.get("index")
-                    if block_height is None:
-                        block_height = "?"
-                    
-                    if _canonical(block.get("miner")) == target:
-                        if isinstance(block_height, int) and block_height < activation:
-                            mined_atoms = legacy_reward_atoms
-                        else:
-                            mined_atoms = reward_atoms
-                        tx_history.append({
-                            "sender": "Mined",
-                            "receiver": address,
-                            "amount": _format_atoms(mined_atoms),
-                            "nonce": block.get("timestamp"),
-                            "memo": "",
-                            "signature": "N/A",
-                            "status": f"Mined (Block {block_height})"
-                        })
-                
-                tx_history.sort(key=lambda x: int(x.get("nonce")) if str(x.get("nonce", "")).isdigit() else 0, reverse=True)
-                return tx_history
-            except Exception as mining_err:
-                sys.stderr.write(f"Could not read mined blocks: {mining_err}\n")
+                                "status": "Unconfirmed"
+                            }
+                        ))
+            except Exception as pool_err:
+                sys.stderr.write(f"Could not read txpool: {pool_err}\n")
+
+            entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return [entry for _, _, entry in entries]
 
         except Exception as e:
             sys.stderr.write(f"Error compiling transaction history: {e}\n")
