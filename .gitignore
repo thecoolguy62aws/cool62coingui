@@ -222,6 +222,7 @@ __marimo__/
 # project-specific
 wallet.json
 *.pkl
+blockchain.pkl.bak.*
 *.pem
 peers.txt
 tor.exe

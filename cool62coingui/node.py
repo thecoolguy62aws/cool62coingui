@@ -8,13 +8,13 @@ import logging
 import sys
 import threading
 import time
-from pathlib import Path
 
 from waitress import serve
 from flask import Flask, request, jsonify, g
 
 import config
-from core import (Blockchain, network_id, CHAIN_FILE, is_valid_address,
+from core import (Blockchain, network_id, is_valid_address,
+                  resolve_chain_path, UnsupportedChainFormat,
                   BECH32_ACTIVATION, ATOMIC_ACTIVATION, CONSENSUS_VERSION,
                   COIN_ATOMS, COIN_DECIMALS, MAX_AMOUNT_ATOMS,
                   TX_VERSION_ATOMS, TX_VERSION_LEGACY,
@@ -319,7 +319,9 @@ def main():
     parser.add_argument("--data", default=str(config.DATA_DIR))
     parser.add_argument("--peers", default=str(config.PEERS_FILE))
     parser.add_argument("--tor", default=str(config.TOR_BIN))
-    parser.add_argument("--chain", default=None)
+    parser.add_argument("--chain", default=None,
+                        help="chain store path (default: data/chain.jsonl; "
+                             "a .pkl path is migrated automatically)")
     parser.add_argument("--sync-interval", type=int, default=config.SYNC_INTERVAL)
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
@@ -339,16 +341,23 @@ def main():
         sys.exit(1)
 
     global my_onion, peer_net, blockchain
-    chain_path = Path(args.chain) if args.chain else CHAIN_FILE
-    had_chain = chain_path.exists()
-    blockchain = Blockchain.load(args.chain)
+    chain_path, legacy_path = resolve_chain_path(args.chain)
+    had_chain = chain_path.exists() or (
+        legacy_path is not None and legacy_path.exists())
+    try:
+        blockchain = Blockchain.load(args.chain)
+    except UnsupportedChainFormat as exc:
+        logger.error("%s", exc)
+        logger.error("refusing to start so the existing chain store is not "
+                     "overwritten")
+        sys.exit(1)
     if had_chain:
-        logger.info("loaded chain height=%d tip=%s genesis=%s",
+        logger.info("loaded chain height=%d tip=%s genesis=%s store=%s",
                     blockchain.height, blockchain.last_block.hash[:8],
-                    blockchain.chain[0].hash[:8])
+                    blockchain.chain[0].hash[:8], blockchain.chain_file)
     else:
-        logger.info("no stored chain; mined genesis %s",
-                    blockchain.chain[0].hash[:8])
+        logger.info("no stored chain; mined genesis %s store=%s",
+                    blockchain.chain[0].hash[:8], blockchain.chain_file)
 
     logger.info("starting Tor hidden service (data=%s, socks=%d, port=%d)",
                 args.data, args.socks, args.port)

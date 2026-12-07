@@ -68,7 +68,9 @@ BECH32_HRP = getattr(config, "BECH32_HRP", "c62")
 BECH32_ACTIVATION = getattr(config, "BECH32_ACTIVATION", 1500)
 
 DEFAULT_KEY_FILE = Path(__file__).with_name("public_key.pem")
-CHAIN_FILE = Path(__file__).with_name("blockchain.pkl")
+CHAIN_FILE = config.DATA_DIR / "chain.jsonl"
+LEGACY_CHAIN_FILE = Path(__file__).with_name("blockchain.pkl")
+STORE_FORMAT = 1
 
 
 def _decimal_amount(value):
@@ -605,6 +607,371 @@ def solve_block(candidate, yield_every=1024, nonce_start=0, stride=1,
     block.mine(yield_every=yield_every, step=stride, stop_event=stop_event)
     return block.to_dict()
 
+
+def resolve_chain_path(path=None):
+    """Map a user-supplied chain path to (jsonl store, legacy pickle)."""
+    if path is None or Path(path) == CHAIN_FILE:
+        return CHAIN_FILE, LEGACY_CHAIN_FILE
+    chain_file = Path(path)
+    if chain_file.suffix == ".pkl":
+        return chain_file.with_suffix(".jsonl"), chain_file
+    if chain_file.suffix == ".jsonl":
+        return chain_file, chain_file.with_suffix(".pkl")
+    return chain_file.with_suffix(".jsonl"), chain_file.with_suffix(".pkl")
+
+
+def store_sidecar_paths(chain_file):
+    chain_file = Path(chain_file)
+    base = chain_file.with_suffix("") if chain_file.suffix == ".jsonl" \
+        else chain_file
+    return (base.with_name(base.name + ".meta.json"),
+            base.with_name(base.name + ".mempool.json"))
+
+
+def _utc_stamp():
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def _fsync_dir(path):
+    if os.name != "posix":
+        return
+    try:
+        descriptor = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _unique_path(path):
+    candidate = path
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.{counter}")
+        counter += 1
+    return candidate
+
+
+class ChainStoreError(RuntimeError):
+    pass
+
+
+class UnsupportedChainFormat(ChainStoreError):
+    pass
+
+
+class CorruptChainStore(ChainStoreError):
+    pass
+
+
+class ChainStore:
+    """Incremental JSONL chain storage with atomic metadata sidecars."""
+
+    def __init__(self, chain_file, schema=6):
+        self.chain_file = Path(chain_file)
+        self.meta_file, self.mempool_file = store_sidecar_paths(self.chain_file)
+        self.schema = int(schema)
+
+    def exists(self):
+        return self.chain_file.exists()
+
+    def store_files(self):
+        return [self.chain_file, self.meta_file, self.mempool_file]
+
+    def _read_meta(self):
+        if not self.meta_file.exists():
+            return None
+        try:
+            with self.meta_file.open("r", encoding="utf-8") as handle:
+                meta = json.load(handle)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise CorruptChainStore(
+                f"unreadable metadata {self.meta_file}") from exc
+        if not isinstance(meta, dict):
+            raise CorruptChainStore(
+                f"metadata {self.meta_file} is not an object")
+        fmt = meta.get("format")
+        schema = meta.get("schema")
+        if isinstance(fmt, bool) or not isinstance(fmt, int):
+            raise CorruptChainStore(
+                f"metadata {self.meta_file} has no valid format")
+        if isinstance(schema, bool) or not isinstance(schema, int):
+            raise CorruptChainStore(
+                f"metadata {self.meta_file} has no valid schema")
+        if fmt > STORE_FORMAT or schema > self.schema:
+            raise UnsupportedChainFormat(
+                f"chain store {self.chain_file} uses format {fmt}/schema "
+                f"{schema}; this version supports format {STORE_FORMAT}/"
+                f"schema {self.schema}")
+        if fmt != STORE_FORMAT or schema != self.schema:
+            raise UnsupportedChainFormat(
+                f"chain store {self.chain_file} uses unsupported format "
+                f"{fmt}/schema {schema}")
+        return meta
+
+    def _read_blocks(self):
+        try:
+            with self.chain_file.open("rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            raise CorruptChainStore(
+                f"cannot read chain store {self.chain_file}") from exc
+        if not data:
+            raise CorruptChainStore(f"chain store {self.chain_file} is empty")
+        if not data.endswith(b"\n"):
+            tail = data.rsplit(b"\n", 1)[-1]
+            complete = False
+            try:
+                candidate = json.loads(tail)
+                complete = isinstance(candidate, dict) and "hash" in candidate
+            except (UnicodeError, ValueError):
+                complete = False
+            if complete:
+                with self.chain_file.open("ab") as handle:
+                    handle.write(b"\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                data += b"\n"
+            else:
+                logger.warning("chain store %s has a partial trailing line; "
+                               "truncating it", self.chain_file)
+                keep = data.rfind(b"\n") + 1
+                try:
+                    with self.chain_file.open("r+b") as handle:
+                        handle.truncate(keep)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except OSError as exc:
+                    raise CorruptChainStore(
+                        f"cannot truncate {self.chain_file}") from exc
+                data = data[:keep]
+                if not data:
+                    raise CorruptChainStore(
+                        f"chain store {self.chain_file} has no complete lines")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeError as exc:
+            raise CorruptChainStore(
+                f"chain store {self.chain_file} is not UTF-8") from exc
+        blocks = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                raise CorruptChainStore(
+                    f"blank line {number} in {self.chain_file}")
+            try:
+                raw = json.loads(line)
+            except ValueError as exc:
+                raise CorruptChainStore(
+                    f"invalid JSON on line {number} of {self.chain_file}") from exc
+            try:
+                block = Block.from_dict(raw)
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise CorruptChainStore(
+                    f"invalid block on line {number} of {self.chain_file}") from exc
+            if raw.get("hash") != block.hash:
+                raise CorruptChainStore(
+                    f"hash mismatch on line {number} of {self.chain_file}")
+            blocks.append(block)
+        return blocks
+
+    def _read_mempool(self):
+        if not self.mempool_file.exists():
+            return []
+        try:
+            with self.mempool_file.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, UnicodeError, ValueError):
+            logger.warning("ignoring unreadable mempool sidecar %s",
+                           self.mempool_file)
+            return []
+        if not isinstance(data, dict):
+            logger.warning("ignoring invalid mempool sidecar %s",
+                           self.mempool_file)
+            return []
+        fmt = data.get("format")
+        schema = data.get("schema")
+        if isinstance(fmt, int) and not isinstance(fmt, bool) \
+                and fmt > STORE_FORMAT:
+            raise UnsupportedChainFormat(
+                f"mempool {self.mempool_file} uses newer format {fmt}")
+        if isinstance(schema, int) and not isinstance(schema, bool) \
+                and schema > self.schema:
+            raise UnsupportedChainFormat(
+                f"mempool {self.mempool_file} uses newer schema {schema}")
+        transactions = data.get("transactions")
+        if not isinstance(transactions, list):
+            return []
+        return [tx for tx in transactions if isinstance(tx, dict)]
+
+    def load(self):
+        meta = self._read_meta()
+        blocks = self._read_blocks()
+        if not blocks:
+            raise CorruptChainStore(
+                f"chain store {self.chain_file} has no blocks")
+        stale = meta is None
+        if meta is not None:
+            meta_height = meta.get("height")
+            if isinstance(meta_height, int) and not isinstance(meta_height, bool) \
+                    and meta_height > len(blocks):
+                raise CorruptChainStore(
+                    f"chain metadata {self.meta_file} expects {meta_height} "
+                    f"blocks but only {len(blocks)} are stored")
+            if (meta_height != len(blocks)
+                    or meta.get("genesis") != blocks[0].hash
+                    or meta.get("tip") != blocks[-1].hash):
+                stale = True
+                logger.warning(
+                    "chain metadata for %s does not match stored blocks "
+                    "(metadata height=%s, blocks=%d); rebuilding",
+                    self.chain_file, meta_height, len(blocks))
+        return blocks, meta, self._read_mempool(), stale
+
+    def appendable_height(self, chain):
+        if not chain or not self.chain_file.exists():
+            return None
+        try:
+            meta = self._read_meta()
+        except UnsupportedChainFormat:
+            raise
+        except CorruptChainStore:
+            return None
+        if meta is None:
+            return None
+        height = meta.get("height")
+        if isinstance(height, bool) or not isinstance(height, int) \
+                or height < 1 or height > len(chain):
+            return None
+        if meta.get("genesis") != chain[0].hash:
+            return None
+        if meta.get("tip") != chain[height - 1].hash:
+            return None
+        try:
+            size = self.chain_file.stat().st_size
+            if meta.get("size") != size:
+                return None
+            with self.chain_file.open("rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    return None
+        except OSError:
+            return None
+        return height
+
+    @staticmethod
+    def _write_json_atomic(path, payload):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, separators=(",", ":"),
+                          sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, path)
+            _fsync_dir(path.parent)
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _encode_block(block):
+        return (json.dumps(block.to_dict(), separators=(",", ":"),
+                           sort_keys=True) + "\n").encode("utf-8")
+
+    def _replace_chain(self, chain):
+        self.chain_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=self.chain_file.name + ".", suffix=".tmp",
+            dir=str(self.chain_file.parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                for block in chain:
+                    handle.write(self._encode_block(block))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, self.chain_file)
+            _fsync_dir(self.chain_file.parent)
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
+
+    def _append_chain(self, blocks):
+        if not blocks:
+            return
+        with self.chain_file.open("ab") as handle:
+            for block in blocks:
+                handle.write(self._encode_block(block))
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def save(self, chain, difficulty, reward, miner_address,
+             transactions=(), pending_debits=None, append=None):
+        if not chain:
+            raise ValueError("cannot save an empty chain")
+        if append is None:
+            append = self.appendable_height(chain)
+        elif append is False:
+            try:
+                self._read_meta()
+            except UnsupportedChainFormat:
+                raise
+            except CorruptChainStore:
+                pass
+            append = None
+        if append is not None:
+            self._append_chain(chain[append:])
+        else:
+            self._replace_chain(chain)
+        size = self.chain_file.stat().st_size
+        meta = {
+            "format": STORE_FORMAT,
+            "schema": self.schema,
+            "height": len(chain),
+            "genesis": chain[0].hash,
+            "tip": chain[-1].hash,
+            "size": size,
+            "difficulty": difficulty,
+            "reward": reward,
+            "miner_address": miner_address,
+            "updated_at": int(time.time()),
+        }
+        self._write_json_atomic(self.meta_file, meta)
+        self._write_json_atomic(self.mempool_file, {
+            "format": STORE_FORMAT,
+            "schema": self.schema,
+            "transactions": list(transactions or ()),
+            "pending_debits": {
+                str(address): amount
+                for address, amount in (pending_debits or {}).items()
+                if isinstance(amount, int) and not isinstance(amount, bool)
+            },
+        })
+
+    def quarantine(self, reason="corrupt"):
+        stamp = _utc_stamp()
+        for path in self.store_files():
+            if not path.exists():
+                continue
+            destination = _unique_path(
+                path.with_name(f"{path.name}.{reason}.{stamp}"))
+            try:
+                os.replace(path, destination)
+                logger.error("moved %s aside to %s", path, destination)
+            except OSError:
+                logger.error("could not move %s aside", path, exc_info=True)
+
+
 class Blockchain:
     _schema_version = 6
 
@@ -618,6 +985,7 @@ class Blockchain:
             raise ValueError("reward must be a number")
         self.reward = reward if isinstance(reward, int) else coins_to_atoms(reward)
         self.miner_address = miner_address or _default_key_address()
+        chain_file, self._legacy_chain_file = resolve_chain_path(chain_file)
         self.chain_file = Path(chain_file)
         self._lock = threading.Lock()
         self._save_lock = threading.Lock()
@@ -651,51 +1019,113 @@ class Blockchain:
         self.reward = reward
         self.miner_address = state.get("miner_address") or _default_key_address()
         self.chain_file = CHAIN_FILE
+        self._legacy_chain_file = LEGACY_CHAIN_FILE
+        self._deterministic = False
         self._lock = threading.Lock()
         self._save_lock = threading.Lock()
         self._prune_invalid_mempool()
 
-    def save(self, path=None):
+    def save(self, path=None, replace=False):
         chain_file = Path(path) if path else self.chain_file
-        chain_file.parent.mkdir(parents=True, exist_ok=True)
+        store_path, _ = resolve_chain_path(chain_file)
+        store = ChainStore(store_path, schema=self._schema_version)
         save_lock = getattr(self, "_save_lock", None)
         if save_lock is None:
             save_lock = self._save_lock = threading.Lock()
         with save_lock:
-            fd, temp_name = tempfile.mkstemp(
-                prefix=chain_file.name + ".", suffix=".tmp",
-                dir=str(chain_file.parent))
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    pickle.dump(self, f)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(temp_name, chain_file)
-            except BaseException:
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
-                raise
+            store.save(self.chain, self.difficulty, self.reward,
+                       self.miner_address, self.unconfirmed_transactions,
+                       self.pending_debits,
+                       append=False if replace else None)
 
     @classmethod
     def load(cls, path=None):
-        chain_file = Path(path) if path else CHAIN_FILE
-        if not chain_file.exists():
-            return cls(chain_file=chain_file)
-        try:
-            with open(chain_file, "rb") as f:
-                instance = pickle.load(f)
-            instance.chain_file = chain_file
-            if getattr(instance, "_lock", None) is None:
-                instance._lock = threading.Lock()
-            if not instance.is_chain_valid():
-                logger.warning("stored chain invalid on load; "
-                               "starting fresh from deterministic genesis")
-                return cls(chain_file=chain_file)
-            return instance
-        except Exception:
-            return cls(chain_file=chain_file)
+        chain_file, legacy_file = resolve_chain_path(path)
+        store = ChainStore(chain_file, schema=cls._schema_version)
+
+        if store.exists():
+            try:
+                loaded = store.load()
+            except UnsupportedChainFormat:
+                raise
+            except CorruptChainStore as exc:
+                logger.error("chain store %s is corrupt (%s); moving it aside",
+                             chain_file, exc)
+                store.quarantine()
+                loaded = None
+            if loaded is not None:
+                blocks, meta, mempool, stale = loaded
+                instance = cls(chain_file=chain_file)
+                if meta:
+                    difficulty = meta.get("difficulty")
+                    if isinstance(difficulty, int) \
+                            and not isinstance(difficulty, bool):
+                        instance.difficulty = difficulty
+                    reward = meta.get("reward")
+                    if isinstance(reward, int) and not isinstance(reward, bool):
+                        instance.reward = reward
+                    miner = meta.get("miner_address")
+                    if isinstance(miner, str) and miner:
+                        instance.miner_address = miner
+                if instance.validate_chain(blocks):
+                    instance.chain = blocks
+                    instance.unconfirmed_transactions = mempool
+                    instance._prune_invalid_mempool()
+                    if stale:
+                        try:
+                            instance.save(replace=True)
+                        except Exception:
+                            logger.warning("could not refresh chain metadata",
+                                           exc_info=True)
+                    return instance
+                logger.error("stored chain %s failed validation; moving it "
+                             "aside", chain_file)
+                store.quarantine()
+
+        if legacy_file is not None and legacy_file.exists():
+            stamp = _utc_stamp()
+            try:
+                with legacy_file.open("rb") as handle:
+                    legacy = pickle.load(handle)
+                if not isinstance(legacy, cls):
+                    raise ValueError("pickle does not contain a Blockchain")
+                if not isinstance(legacy.chain, list) or not legacy.chain:
+                    raise ValueError("legacy chain is empty")
+                instance = cls(chain_file=chain_file)
+                if not instance.validate_chain(legacy.chain):
+                    raise ValueError("legacy chain failed validation")
+                instance.chain = legacy.chain
+                instance.unconfirmed_transactions = list(
+                    getattr(legacy, "unconfirmed_transactions", ()) or ())
+                instance.difficulty = getattr(
+                    legacy, "difficulty", instance.difficulty)
+                instance.reward = getattr(legacy, "reward", instance.reward)
+                instance.miner_address = (
+                    getattr(legacy, "miner_address", None)
+                    or instance.miner_address)
+                instance._prune_invalid_mempool()
+                instance.save(replace=True)
+                backup = legacy_file.with_name(
+                    f"{legacy_file.name}.bak.{stamp}")
+                os.replace(legacy_file, backup)
+                logger.info("imported legacy chain %s into %s (%d blocks; "
+                            "backup %s)", legacy_file, chain_file,
+                            len(instance.chain), backup)
+                return instance
+            except Exception as exc:
+                logger.error("legacy chain import failed for %s: %s",
+                             legacy_file, exc)
+                destination = legacy_file.with_name(
+                    f"{legacy_file.name}.invalid.{stamp}")
+                try:
+                    os.replace(legacy_file, destination)
+                    logger.error("moved unusable legacy chain to %s",
+                                 destination)
+                except OSError:
+                    logger.warning("could not move legacy chain aside",
+                                   exc_info=True)
+
+        return cls(chain_file=chain_file)
 
     def create_genesis_block(self):
         if self._deterministic and config.GENESIS:
@@ -1083,7 +1513,7 @@ class Blockchain:
             self.chain = blocks
             self._drop_confirmed()
             self._prune_invalid_mempool()
-            self.save()
+            self.save(replace=True)
         return True
 
     def _sync_state(self):
